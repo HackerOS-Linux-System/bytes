@@ -1,0 +1,50 @@
+use "bit -> colors"
+use "bit -> progress-bar" from "pb"
+
+pub fn ok(msg: string) is
+    write(colors::green(colors::bold("  ✓ ")) + msg)
+    io_flush()
+end
+
+pub fn info(msg: string) is
+    write(colors::cyan("  • ") + msg)
+    io_flush()
+end
+
+pub fn warn(msg: string) is
+    write(colors::yellow(colors::bold("  ! ")) + msg)
+    io_flush()
+end
+
+pub fn fail(msg: string) is
+    write(colors::red(colors::bold("  ✗ ")) + msg)
+    io_flush()
+end
+
+pub fn head(msg: string) is
+    write(colors::bold(colors::magenta("bytes ")) + colors::bold(msg))
+    io_flush()
+end
+
+pub fn dim(msg: string) -> string is
+    return colors::dim(msg)
+end
+
+pub fn bold(msg: string) -> string is
+    return colors::bold(msg)
+end
+
+pub fn accent(msg: string) -> string is
+    return colors::cyan(msg)
+end
+
+;; Jedna klatka paska: done z total.
+pub fn progress(done: int, total: int, label: string) is
+    let mut p = pb::bar::bar_new(total, label)
+    p = p.inc(done)
+    p.draw()
+end
+
+pub fn progress_end() is
+    write("")
+end
