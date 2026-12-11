@@ -1,0 +1,309 @@
+use "std -> env" from "env"
+use "std -> fs" from "fs"
+mod nb_ui
+mod nb_diag
+mod nb_util
+mod nb_hk
+mod nb_manifest
+mod nb_detect
+mod nb_tool
+mod nb_cross
+mod nb_build
+mod nb_deps
+mod nb_extra
+
+extern static [c] is
+    fn exit(code: int)
+end
+
+struct Cli is
+    pub cmd:      string
+    pub pos:      [string]
+    pub rest:     [string]
+    pub target:   string
+    pub lang:     string
+    pub output:   string
+    pub features: string
+    pub image:    string
+    pub backend:  string
+    pub release:  bool
+    pub all:      bool
+    pub lib:      bool
+    pub check:    bool
+    pub isolated: bool
+end
+
+fn parse_cli(argv: [string]) -> Cli is
+    let mut c: Cli = Cli { cmd: "help", pos: [], rest: [], target: "", lang: "", output: "", features: "", image: "alpine:3.20", backend: "", release: false, all: false, lib: false, check: false, isolated: false }
+    let n: int = array_len(argv)
+    if n < 2 is return c end
+    c.cmd = argv[1]
+    let mut i: int = 2
+    while i < n is
+        let a: string = argv[i]
+        let mut value: string = ""
+        let takes: bool = a == "--target" || a == "--lang" || a == "-o" || a == "--output" || a == "--features" || a == "--image" || a == "--backend"
+        if takes is
+            if i + 1 >= n is nb_diag::die("cli::value", "opcja " + a + " wymaga wartosci", "bytes help") end
+            i = i + 1
+            value = argv[i]
+        end
+        if a == "--" is
+            i = i + 1
+            while i < n is
+                c.rest = array_push(c.rest, argv[i])
+                i = i + 1
+            end
+        elsif a == "--target" is c.target = value
+        elsif a == "--lang" is c.lang = value
+        elsif a == "-o" || a == "--output" is c.output = value
+        elsif a == "--features" is c.features = value
+        elsif a == "--image" is c.image = value
+        elsif a == "--backend" is c.backend = value
+        elsif a == "--release" || a == "-r" is c.release = true
+        elsif a == "--all-targets" is c.all = true
+        elsif a == "--lib" is c.lib = true
+        elsif a == "--check" is c.check = true
+        elsif a == "--isolated" is c.isolated = true
+        elsif string_starts_with(a, "-") is
+            nb_diag::die("cli::flag", "nieznana opcja: " + a, "argumenty programu podaj po --")
+        else
+            c.pos = array_push(c.pos, a)
+        end
+        i = i + 1
+    end
+    return c
+end
+
+fn row(cmd: string, desc: string) is
+    write("  " + nb_ui::accent(cmd))
+    write("      " + desc)
+end
+
+fn help() is
+    nb_ui::head("0.1.0 — H# i HackerScript, z cross-kompilacja")
+    row("new <nazwa> [--lang h#|hs] [--lib] / init", "nowy projekt")
+    row("build [--release] [--target T | --all-targets]", "buduj (sam wykrywa jezyk)")
+    row("run [-- args] / check / test / fmt [--check] / clean", "praca z projektem")
+    row("add <nazwa> [spec] / remove / install / update", "zaleznosci")
+    row("list / search <tekst> / info <nazwa>", "indeks bibliotek")
+    row("targets / cc|c++|ar [--target T] -- ... / env <T>", "cross-kompilacja")
+    row("toolchain list|install|default|remove|verify", "wersje H#, HackerScript, Zig")
+    row("detect / doctor / cmd <nazwa>", "diagnostyka i wlasne polecenia")
+    row("build --isolated [--image X]", "build w kontenerze (Linux, root)")
+end
+
+fn project(c: Cli) -> nb_manifest::Project is
+    let here: string = fs::cwd()
+    let root: string = nb_manifest::find_root(here)
+    if root == "" is return nb_manifest::bare(here) end
+    return nb_manifest::load(root)
+end
+
+fn manifest_project(c: Cli) -> nb_manifest::Project is
+    let p: nb_manifest::Project = project(c)
+    if p.file == "" is nb_diag::die("manifest::missing", "brak Bytes.hk / Bit.hk", "bytes init") end
+    return p
+end
+
+fn opts(c: Cli, target: string) -> nb_build::BuildOpts is
+    return nb_build::BuildOpts { target: target, release: c.release, output: c.output, backend: c.backend, features: c.features, verbose: false }
+end
+
+fn arg(c: Cli, i: int, usage: string) -> string is
+    if array_len(c.pos) <= i is nb_diag::die("cli::usage", "brakuje argumentu", usage) end
+    return c.pos[i]
+end
+
+fn do_build(c: Cli, argv: [string]) -> int is
+    let p: nb_manifest::Project = project(c)
+    if c.isolated is
+        let mut again: [string] = []
+        let mut skip: bool = false
+        let mut i: int = 1
+        while i < array_len(argv) is
+            if skip is skip = false
+            elsif argv[i] == "--image" is skip = true
+            elsif argv[i] != "--isolated" is again = array_push(again, argv[i])
+            end
+            i = i + 1
+        end
+        let me: string = nb_util::capture("readlink -f \"$(command -v " + nb_util::q(argv[0]) + ")\"")
+        return nb_extra::isolated(p.root, c.image, me, again)
+    end
+    let d: nb_detect::Detected = nb_detect::detect(p, c.lang)
+    if !c.all is
+        let _ = nb_build::build(p, d, opts(c, c.target))
+        return 0
+    end
+    let mut targets: [string] = nb_hk::list(nb_hk::get(p.doc, "cross/targets"))
+    if array_len(targets) == 0 is
+        nb_diag::die("cross::none", "brak listy celow", "[cross] -> targets => [x86_64-linux-musl, aarch64-linux-musl]")
+    end
+    if c.output != "" is nb_diag::die("cross::output", "-o nie laczy sie z --all-targets", "") end
+    for t in targets is
+        let _ = nb_build::build(p, d, opts(c, t))
+    end
+    return 0
+end
+
+fn do_toolchain(c: Cli) -> int is
+    let sub: string = arg(c, 0, "bytes toolchain list|install|default|remove|verify")
+    if sub == "verify" is return nb_tool::verify_all() end
+    if sub == "list" is
+        for k in ["hsharp", "hackerscript", "zig"] is
+            let t: nb_tool::Tool = nb_tool::locate(k, "")
+            if t.cmd == "" is
+                nb_ui::warn(k + ": brak")
+            else
+                nb_ui::ok(k + " " + t.version + nb_ui::dim("  (" + t.source + ")"))
+            end
+            for v in nb_tool::installed(k) is
+                nb_ui::info("w ~/.bytes: " + v)
+            end
+        end
+        return 0
+    end
+    let spec: [string] = string_split(arg(c, 1, "bytes toolchain " + sub + " h#@1.0"), "@")
+    let kind: string = nb_tool::kind_of(spec[0])
+    let mut ver: string = ""
+    if array_len(spec) > 1 is ver = spec[1] end
+    if sub == "install" is
+        let _ = nb_tool::install(kind, ver)
+    elsif sub == "default" is
+        nb_tool::set_default(kind, ver)
+    elsif sub == "remove" is
+        nb_tool::remove(kind, ver)
+    else
+        nb_diag::die("cli::usage", "nieznane: toolchain " + sub, "list|install|default|remove|verify")
+    end
+    return 0
+end
+
+fn doctor() -> int is
+    nb_ui::head("doctor: " + nb_util::host_os() + " " + nb_util::host_arch())
+    for t in ["curl", "tar", "git", "g++", "cargo", "rustup", "grep"] is
+        if nb_util::has(t) is nb_ui::ok(t) else nb_ui::warn(t + " — brak") end
+    end
+    for k in ["hsharp", "hackerscript", "zig"] is
+        let t: nb_tool::Tool = nb_tool::locate(k, "")
+        if t.cmd == "" is
+            nb_ui::warn(k + " — brak (zostanie pobrany przy pierwszym uzyciu)")
+        else
+            nb_ui::ok(k + " " + t.version + nb_ui::dim("  (" + t.source + ")"))
+        end
+    end
+    return 0
+end
+
+fn show(l: nb_deps::Lib) is
+    write("  " + nb_ui::bold(l.name) + " " + nb_ui::dim(l.version))
+    write("      " + l.desc)
+end
+
+fn dispatch(c: Cli, argv: [string]) -> int is
+    let cmd: string = c.cmd
+    if cmd == "help" || cmd == "--help" || cmd == "-h" is
+        help()
+    elsif cmd == "--version" || cmd == "-V" is
+        write("bytes 0.1.0")
+    elsif cmd == "new" || cmd == "init" is
+        let mut lang: string = "hsharp"
+        if c.lang != "" is lang = nb_detect::normalize(c.lang) end
+        if lang == "" is nb_diag::die("detect::lang", "nieznany jezyk: " + c.lang, "h# albo hs") end
+        if cmd == "new" is
+            let name: string = arg(c, 0, "bytes new <nazwa>")
+            if fs::exists(name) is nb_diag::die("new::exists", name + " juz istnieje", "uzyj `bytes init` w srodku") end
+            nb_extra::scaffold(fs::cwd() + "/" + name, name, lang, c.lib)
+        else
+            let here: string = fs::cwd()
+            let parts: [string] = string_split(here, "/")
+            if c.lang == "" is
+                let d: nb_detect::Detected = nb_detect::detect(nb_manifest::bare(here), "")
+                lang = d.lang
+            end
+            nb_extra::scaffold(here, parts[array_len(parts) - 1], lang, c.lib)
+        end
+    elsif cmd == "build" is
+        return do_build(c, argv)
+    elsif cmd == "run" is
+        let p: nb_manifest::Project = project(c)
+        return nb_build::run(p, nb_detect::detect(p, c.lang), opts(c, c.target), c.rest)
+    elsif cmd == "check" || cmd == "test" || cmd == "fmt" is
+        let p: nb_manifest::Project = project(c)
+        let d: nb_detect::Detected = nb_detect::detect(p, c.lang)
+        if cmd == "check" is return nb_build::check(p, d) end
+        if cmd == "test" is return nb_build::test(p, d) end
+        return nb_build::fmt(p, d, c.check)
+    elsif cmd == "clean" is
+        nb_build::clean(manifest_project(c))
+    elsif cmd == "detect" is
+        let d: nb_detect::Detected = nb_detect::detect(project(c), c.lang)
+        nb_ui::ok(nb_detect::pretty(d.lang) + "  wejscie: " + d.entry + nb_ui::dim("  [" + d.reason + "]"))
+    elsif cmd == "add" is
+        let p: nb_manifest::Project = manifest_project(c)
+        let name: string = arg(c, 0, "bytes add <nazwa> [newest|^1.0|'git URL']")
+        let mut spec: string = ""
+        if array_len(c.pos) > 1 is spec = c.pos[1] end
+        nb_deps::add(p, name, spec)
+        let _ = nb_deps::ensure(nb_manifest::load(p.root))
+    elsif cmd == "remove" is
+        nb_deps::remove(manifest_project(c), arg(c, 0, "bytes remove <nazwa>"))
+    elsif cmd == "install" is
+        let _ = nb_deps::ensure(manifest_project(c))
+        nb_ui::ok("zaleznosci gotowe")
+    elsif cmd == "update" is
+        let p: nb_manifest::Project = manifest_project(c)
+        fs::remove(p.root + "/Bytes.lock")
+        nb_deps::refresh_index()
+        let _ = nb_deps::ensure(p)
+        nb_ui::ok("zaktualizowano")
+    elsif cmd == "list" is
+        let p: nb_manifest::Project = manifest_project(c)
+        for d in nb_manifest::deps(p) is
+            nb_ui::info(d.name + " " + d.version + d.path + d.git + " " + d.rev)
+        end
+    elsif cmd == "search" || cmd == "info" is
+        let term: string = string_lower(arg(c, 0, "bytes " + cmd + " <tekst>"))
+        for l in nb_deps::index() is
+            if cmd == "info" && l.name == term is
+                show(l)
+                write("      " + l.git)
+            elsif cmd == "search" && (string_contains(string_lower(l.name), term) || string_contains(string_lower(l.desc), term)) is
+                show(l)
+            end
+        end
+    elsif cmd == "targets" is
+        nb_ui::head("cele cross-kompilacji")
+        for t in nb_cross::known() is
+            let mut note: string = ""
+            if string_contains(t, "windows") is note = nb_ui::dim("  (tylko HackerScript)") end
+            write("  " + t + note)
+        end
+    elsif cmd == "env" is
+        nb_cross::print_env(nb_cross::parse(arg(c, 0, "bytes env <cel>")))
+    elsif cmd == "cc" || cmd == "c++" || cmd == "ar" is
+        let mut rest: [string] = c.rest
+        if array_len(rest) == 0 is rest = c.pos end
+        return nb_cross::passthrough(cmd, c.target, rest)
+    elsif cmd == "toolchain" is
+        return do_toolchain(c)
+    elsif cmd == "doctor" is
+        return doctor()
+    else
+        ;; wlasne polecenia z [commands], takze jako `bytes cmd <nazwa>`
+        let p: nb_manifest::Project = project(c)
+        let mut name: string = cmd
+        if cmd == "cmd" is name = arg(c, 0, "bytes cmd <nazwa>") end
+        let line: string = nb_hk::get(p.doc, "commands/" + name)
+        if line == "" is nb_diag::die("cli::unknown", "nieznane polecenie: " + name, "bytes help") end
+        return nb_util::exec("cd " + nb_util::q(p.root) + " && " + line)
+    end
+    return 0
+end
+
+fn main() is
+    let argv: [string] = env::args()
+    let code: int = dispatch(parse_cli(argv), argv)
+    if code != 0 is exit(code) end
+end
