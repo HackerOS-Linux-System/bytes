@@ -1,0 +1,317 @@
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+mod nb_util
+mod nb_ui
+mod nb_diag
+mod nb_semver
+
+pub struct Tool is
+    pub cmd:     string   ;; gotowe do wklejenia w powloke
+    pub version: string
+    pub std_dir: string
+    pub source:  string   ;; env | system | bytes
+end
+
+fn repo(kind: string) -> string is
+    if kind == "hsharp" is return "https://github.com/HackerOS-Linux-System/H-Sharp" end
+    return "https://github.com/HackerOS-Linux-System/HackerScript"
+end
+
+fn bin_name(kind: string) -> string is
+    if kind == "hsharp" is return "hsharp" end
+    if kind == "hackerscript" is return "hackerc" end
+    return "zig"
+end
+
+pub fn kind_of(s: string) -> string is
+    let l: string = string_lower(s)
+    if l == "h#" || l == "hsharp" is return "hsharp" end
+    if l == "hs" || l == "hackerscript" is return "hackerscript" end
+    if l == "zig" is return "zig" end
+    nb_diag::die("toolchain::kind", "nieznany toolchain: " + s, "dostepne: h#, hs, zig")
+    return ""
+end
+
+pub fn default_version(kind: string) -> string is
+    if kind == "hsharp" is return "1.0" end
+    if kind == "hackerscript" is return "0.6" end
+    return "0.15.2"
+end
+
+fn dir_of(kind: string) -> string is
+    return nb_util::home() + "/toolchains/" + kind
+end
+
+fn version_of(kind: string, cmd: string) -> string is
+    if kind == "zig" is return nb_util::capture(cmd + " version 2>/dev/null") end
+    let out: string = nb_util::capture(cmd + " --version 2>/dev/null | head -n 1")
+    let words: [string] = string_split(out, " ")
+    if array_len(words) < 2 is return "" end
+    return words[array_len(words) - 1]
+end
+
+pub fn installed(kind: string) -> [string] is
+    let d: string = dir_of(kind)
+    let mut out: [string] = []
+    if !fs::is_dir(d) is return out end
+    for line in string_split(nb_util::capture("ls " + nb_util::q(d)), "\n") is
+        if line != "" && fs::is_file(d + "/" + line + "/" + bin_name(kind)) is
+            out = array_push(out, line)
+        end
+    end
+    return out
+end
+
+;; Najlepsza zainstalowana wersja spelniajaca wymaganie.
+fn best_managed(kind: string, req: string) -> string is
+    let pinned: string = string_trim(nb_util::read_or(dir_of(kind) + "/default", ""))
+    let all: [string] = installed(kind)
+    if pinned != "" && nb_util::contains(all, pinned) && nb_semver::satisfies(pinned, req) is return pinned end
+    let mut best: string = ""
+    for v in all is
+        if nb_semver::satisfies(v, req) && (best == "" || nb_semver::compare(v, best) > 0) is best = v end
+    end
+    return best
+end
+
+pub fn set_default(kind: string, ver: string) is
+    if !nb_util::contains(installed(kind), ver) is
+        nb_diag::die("toolchain::missing", kind + " " + ver + " nie jest zainstalowany", "bytes toolchain install " + kind + "@" + ver)
+    end
+    let _ = fs::write(dir_of(kind) + "/default", ver)
+    nb_ui::ok("domyslny " + kind + " = " + ver)
+end
+
+pub fn remove(kind: string, ver: string) is
+    if !nb_util::contains(installed(kind), ver) is
+        nb_diag::die("toolchain::missing", kind + " " + ver + " nie jest zainstalowany", "bytes toolchain list")
+    end
+    fs::rmdir_all(dir_of(kind) + "/" + ver)
+    nb_ui::ok("usunieto " + kind + " " + ver)
+end
+
+pub fn need_curl() is
+    if !nb_util::has("curl") is
+        nb_diag::die("net::curl", "brak programu curl", "zainstaluj curl i sprobuj ponownie")
+    end
+end
+
+;; Pobieranie z paskiem postepu: curl w tle, my mierzymy rozmiar pliku.
+pub fn download(url: string, dest: string, label: string) -> bool is
+    need_curl()
+    let total_s: string = nb_util::capture("curl -sSIL " + nb_util::q(url) + " | tr -d '\\r' | awk 'tolower($1)==\"content-length:\"{{n=$2}} END{{print n}}'")
+    let mut total: int = 0
+    if nb_util::is_int(total_s) is total = str_to_int(total_s) end
+    let part: string = dest + ".part"
+    let mark: string = dest + ".rc"
+    let _ = nb_util::exec("rm -f " + nb_util::q(mark) + " " + nb_util::q(part))
+    let job: string = "curl -fsSL --retry 2 -o " + nb_util::q(part) + " " + nb_util::q(url) + "; echo $? > " + nb_util::q(mark)
+    let _ = nb_util::exec("( " + job + " ) >/dev/null 2>&1 &")
+    while !fs::is_file(mark) is
+        if total > 0 && fs::is_file(part) is nb_ui::progress(fs::size(part) / 1024, total / 1024, label) end
+        let _ = nb_util::exec("sleep 0.2 2>/dev/null || sleep 1")
+    end
+    let _ = nb_util::exec("sleep 0.1")
+    let rc: string = string_trim(fs::read(mark))
+    fs::remove(mark)
+    if rc != "0" is
+        let _ = nb_util::exec("rm -f " + nb_util::q(part))
+        return false
+    end
+    if total > 0 is
+        nb_ui::progress(total / 1024, total / 1024, label)
+        nb_ui::progress_end()
+    end
+    fs::rename(part, dest)
+    return true
+end
+
+pub fn sha256(path: string) -> string is
+    let cmd: string = "(sha256sum " + nb_util::q(path) + " 2>/dev/null || shasum -a 256 " + nb_util::q(path) + ") | cut -d' ' -f1"
+    return nb_util::capture(cmd)
+end
+
+pub fn latest(kind: string) -> string is
+    need_curl()
+    let url: string = nb_util::capture("curl -sSIL -o /dev/null -w '%{{url_effective}}' " + repo(kind) + "/releases/latest")
+    let parts: [string] = string_split(url, "/tag/")
+    if array_len(parts) < 2 is return default_version(kind) end
+    return nb_semver::clean(parts[1])
+end
+
+fn only_linux_x86(kind: string) is
+    if nb_util::host_os() != "linux" || nb_util::host_arch() != "x86_64" is
+        nb_diag::die("toolchain::host", "bytes umie pobrac " + kind + " tylko dla linux-x86_64", "zbuduj kompilator samodzielnie i wskaz go przez BYTES_HSHARP / BYTES_HACKERC; na Windows uzyj WSL")
+    end
+end
+
+fn safe_version(v: string) is
+    if v == "" || string_contains(v, "/") || string_contains(v, " ") || string_starts_with(v, ".") is
+        nb_diag::die("toolchain::version", "niepoprawny numer wersji: " + v, "przyklad: 1.0")
+    end
+end
+
+;; Standardowa biblioteka H# z archiwum zrodel danego taga.
+fn install_std(ver: string, into: string) is
+    let tar: string = into + "/src.tar.gz"
+    let url: string = repo("hsharp") + "/archive/refs/tags/v" + ver + ".tar.gz"
+    if !download(url, tar, "std H# " + ver) is
+        nb_diag::die("toolchain::std", "nie udalo sie pobrac std dla H# " + ver, url)
+    end
+    let tmp: string = into + "/unpack"
+    nb_util::mkdirs(tmp)
+    let cmd: string = "tar -xzf " + nb_util::q(tar) + " -C " + nb_util::q(tmp) + " && mv " + nb_util::q(tmp) + "/*/std " + nb_util::q(into + "/std")
+    if nb_util::exec(cmd) != 0 is
+        nb_diag::die("toolchain::std", "nie udalo sie rozpakowac std", tar)
+    end
+    fs::rmdir_all(tmp)
+    fs::remove(tar)
+end
+
+fn install_zig(ver: string, into: string) is
+    let mut os: string = nb_util::host_os()
+    let arch: string = nb_util::host_arch()
+    let index: string = into + "/index.json"
+    if !download("https://ziglang.org/download/index.json", index, "indeks zig") is
+        nb_diag::die("toolchain::zig", "nie moge pobrac indeksu ziglang.org", "zainstaluj zig samodzielnie i ustaw BYTES_ZIG=/sciezka/zig")
+    end
+    let text: string = fs::read(index)
+    let name: string = "zig-" + arch + "-" + os + "-" + ver + ".tar.xz"
+    let url: string = "https://ziglang.org/download/" + ver + "/" + name
+    let hit: [string] = string_split(text, url + "\"")
+    if array_len(hit) < 2 is
+        nb_diag::die("toolchain::zig", "ziglang.org nie ma " + name, "wybierz inna wersje: bytes toolchain install zig@X.Y.Z")
+    end
+    let sum: [string] = string_split(hit[1], "\"shasum\"")
+    if array_len(sum) < 2 is nb_diag::die("toolchain::zig", "brak sumy kontrolnej w indeksie", url) end
+    let want: string = string_split(sum[1], "\"")[1]
+    let tar: string = into + "/" + name
+    if !download(url, tar, "zig " + ver) is nb_diag::die("toolchain::zig", "pobieranie nieudane", url) end
+    if sha256(tar) != want is
+        fs::remove(tar)
+        nb_diag::die("toolchain::checksum", "zla suma SHA-256 dla " + name, "plik usuniety, sprobuj ponownie")
+    end
+    if nb_util::exec("tar -xJf " + nb_util::q(tar) + " -C " + nb_util::q(into) + " --strip-components=1") != 0 is
+        nb_diag::die("toolchain::zig", "rozpakowanie nieudane (potrzebny tar i xz)", tar)
+    end
+    fs::remove(tar)
+    fs::remove(index)
+end
+
+;; Instaluje do ~/.bytes. ver == "latest" pyta GitHuba.
+pub fn install(kind: string, requested: string) -> string is
+    let mut ver: string = requested
+    if ver == "" || ver == "latest" || ver == "newest" is
+        if kind == "zig" is ver = default_version(kind) else ver = latest(kind) end
+    end
+    safe_version(ver)
+    let into: string = dir_of(kind) + "/" + ver
+    let bin: string = into + "/" + bin_name(kind)
+    if fs::is_file(bin) is
+        nb_ui::info(kind + " " + ver + " juz zainstalowany")
+        return ver
+    end
+    if kind != "zig" is only_linux_x86(kind) end
+    nb_ui::head("instaluje " + kind + " " + ver)
+    nb_util::mkdirs(into)
+    if kind == "zig" is
+        install_zig(ver, into)
+    else
+        let url: string = repo(kind) + "/releases/download/v" + ver + "/" + bin_name(kind)
+        if !download(url, bin + ".new", bin_name(kind) + " " + ver) is
+            fs::rmdir_all(into)
+            nb_diag::die("toolchain::download", "nie ma wydania " + kind + " " + ver, url)
+        end
+        if kind == "hsharp" is install_std(ver, into) end
+        let _ = nb_util::exec("chmod +x " + nb_util::q(bin + ".new"))
+        fs::rename(bin + ".new", bin)
+        ;; wydania nie maja opublikowanych sum — zapisujemy wlasna (TOFU) dla `toolchain verify`
+        let _ = fs::write(into + "/sha256", sha256(bin))
+    end
+    nb_ui::ok(kind + " " + ver + " w " + into)
+    return ver
+end
+
+pub fn verify_all() -> int is
+    let mut bad: int = 0
+    for kind in ["hsharp", "hackerscript"] is
+        for v in installed(kind) is
+            let d: string = dir_of(kind) + "/" + v
+            let want: string = string_trim(nb_util::read_or(d + "/sha256", ""))
+            if want != "" && sha256(d + "/" + bin_name(kind)) != want is
+                nb_ui::fail(kind + " " + v + ": suma sie nie zgadza")
+                bad = bad + 1
+            else
+                nb_ui::ok(kind + " " + v)
+            end
+        end
+    end
+    return bad
+end
+
+fn std_for(ver: string) -> string is
+    let system_std: string = "/usr/lib/HackerOS/H#/std"
+    if fs::is_dir(system_std) is return system_std end
+    let dir: string = dir_of("hsharp") + "/" + ver
+    if !fs::is_dir(dir + "/std") is
+        nb_util::mkdirs(dir)
+        install_std(ver, dir)
+    end
+    return dir + "/std"
+end
+
+fn make(kind: string, cmd: string, ver: string, source: string) -> Tool is
+    let mut std_dir: string = ""
+    if kind == "hsharp" is
+        std_dir = env::get("HSHARP_STD_DIR")
+        if std_dir == "" && source == "bytes" is std_dir = dir_of(kind) + "/" + ver + "/std" end
+        if std_dir == "" is std_dir = std_for(ver) end
+    end
+    return Tool { cmd: cmd, version: ver, std_dir: std_dir, source: source }
+end
+
+;; Szuka bez instalowania. Tool.cmd == "" gdy nic nie ma.
+pub fn locate(kind: string, req: string) -> Tool is
+    let mut var: string = "BYTES_ZIG"
+    if kind == "hsharp" is var = "BYTES_HSHARP" end
+    if kind == "hackerscript" is var = "BYTES_HACKERC" end
+    let forced: string = env::get(var)
+    if forced != "" is
+        let c: string = nb_util::q(forced)
+        return make(kind, c, version_of(kind, c), "env")
+    end
+    let mut names: [string] = [bin_name(kind)]
+    if kind == "hsharp" is names = ["h#", "hsharp"] end
+    for n in names is
+        let found: string = nb_util::which(n)
+        if found != "" is
+            let c: string = nb_util::q(found)
+            let v: string = version_of(kind, c)
+            if v != "" && nb_semver::satisfies(v, req) is return make(kind, c, v, "system") end
+        end
+    end
+    let m: string = best_managed(kind, req)
+    if m != "" is
+        return make(kind, nb_util::q(dir_of(kind) + "/" + m + "/" + bin_name(kind)), m, "bytes")
+    end
+    if kind == "zig" && nb_util::exec("python3 -m ziglang version >/dev/null 2>&1") == 0 is
+        let v: string = version_of(kind, "python3 -m ziglang")
+        if nb_semver::satisfies(v, req) is return make(kind, "python3 -m ziglang", v, "system") end
+    end
+    return Tool { cmd: "", version: "", std_dir: "", source: "" }
+end
+
+;; Zwraca dzialajacy toolchain; w razie potrzeby instaluje.
+pub fn require(kind: string, req: string) -> Tool is
+    let t: Tool = locate(kind, req)
+    if t.cmd != "" is return t end
+    let mut want: string = req
+    for p in [">=", "=", "^", "~"] is
+        if string_starts_with(want, p) is want = want[string_len(p)..string_len(want)] end
+    end
+    want = string_trim(want)
+    if want == "" || want == "*" is want = default_version(kind) end
+    nb_ui::warn("brak " + kind + " w systemie — instaluje do " + nb_util::home())
+    let got: string = install(kind, want)
+    return make(kind, nb_util::q(dir_of(kind) + "/" + got + "/" + bin_name(kind)), got, "bytes")
+end
