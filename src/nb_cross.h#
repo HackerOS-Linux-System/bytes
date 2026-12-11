@@ -1,0 +1,100 @@
+use "std -> fs" from "fs"
+mod nb_util
+mod nb_diag
+mod nb_tool
+mod nb_ui
+
+pub struct Target is
+    pub name: string   ;; trojka zig: arch-os-abi
+    pub arch: string
+    pub os:   string
+    pub rust: string
+end
+
+pub fn known() -> [string] is
+    return [
+        "x86_64-linux-musl", "x86_64-linux-gnu", "aarch64-linux-musl", "aarch64-linux-gnu",
+        "riscv64-linux-musl", "x86_64-macos", "aarch64-macos", "x86_64-freebsd", "aarch64-freebsd",
+        "x86_64-windows-gnu", "aarch64-windows-gnu"
+    ]
+end
+
+fn rust_of(arch: string, os: string, abi: string) -> string is
+    if os == "linux" is
+        if arch == "riscv64" is return "riscv64gc-unknown-linux-" + abi end
+        return arch + "-unknown-linux-" + abi
+    end
+    if os == "macos" is return arch + "-apple-darwin" end
+    if os == "windows" is
+        if arch == "aarch64" is return "aarch64-pc-windows-gnullvm" end
+        return arch + "-pc-windows-gnu"
+    end
+    return arch + "-unknown-" + os
+end
+
+;; Akceptuje trojki zig oraz skroty os-arch (linux-aarch64).
+pub fn parse(s: string) -> Target is
+    let mut t: string = string_lower(string_trim(s))
+    let parts: [string] = string_split(t, "-")
+    if array_len(parts) == 2 && (parts[0] == "linux" || parts[0] == "macos" || parts[0] == "windows" || parts[0] == "freebsd") is
+        t = parts[1] + "-" + parts[0]
+    end
+    for k in known() is
+        if k == t || k == t + "-musl" || k == t + "-gnu" is
+            if t == "x86_64-linux" is t = "x86_64-linux-musl" else t = k end
+            let p: [string] = string_split(t, "-")
+            let mut abi: string = ""
+            if array_len(p) > 2 is abi = p[2] end
+            return Target { name: t, arch: p[0], os: p[1], rust: rust_of(p[0], p[1], abi) }
+        end
+    end
+    nb_diag::die("cross::target", "nieznany cel: " + s, "lista celow: bytes targets")
+    return Target { name: "", arch: "", os: "", rust: "" }
+end
+
+pub fn host() -> Target is
+    let os: string = nb_util::host_os()
+    if os == "linux" is return parse(nb_util::host_arch() + "-linux-musl") end
+    return parse(nb_util::host_arch() + "-" + os)
+end
+
+pub fn exe(t: Target, name: string) -> string is
+    if t.os == "windows" is return name + ".exe" end
+    return name
+end
+
+;; Skrypt udajacy kompilator C dla danego celu (dla cargo, make, cmake...).
+pub fn wrapper(zig: nb_tool::Tool, t: Target, tool: string) -> string is
+    let dir: string = nb_util::home() + "/wrappers"
+    nb_util::mkdirs(dir)
+    let mut suffix: string = "cc"
+    if tool == "c++" is suffix = "cxx" end
+    if tool == "ar" is suffix = "ar" end
+    let path: string = dir + "/" + t.name + "-" + suffix
+    let mut line: string = "exec " + zig.cmd + " " + tool
+    if tool != "ar" is
+        ;; cargo/cc-rs dodaja wlasne --target w formacie Rusta — zig go nie rozumie
+        line = "n=$#; i=0; while [ $i -lt $n ]; do a=\"$1\"; shift; case \"$a\" in --target=*) ;; *) set -- \"$@\" \"$a\" ;; esac; i=$((i+1)); done\n" + line + " -target " + t.name
+    end
+    let _ = fs::write(path, "#!/bin/sh\n" + line + " \"$@\"\n")
+    let _ = nb_util::exec("chmod +x " + nb_util::q(path))
+    return path
+end
+
+;; Zmienne srodowiskowe dla dowolnego systemu budowania.
+pub fn print_env(t: Target) is
+    let zig: nb_tool::Tool = nb_tool::require("zig", "")
+    write("export CC=" + nb_util::q(wrapper(zig, t, "cc")))
+    write("export CXX=" + nb_util::q(wrapper(zig, t, "c++")))
+    write("export AR=" + nb_util::q(wrapper(zig, t, "ar")))
+end
+
+pub fn passthrough(tool: string, t_name: string, rest: [string]) -> int is
+    let zig: nb_tool::Tool = nb_tool::require("zig", "")
+    let mut cmd: string = zig.cmd + " " + tool
+    if t_name != "" && tool != "ar" is cmd = cmd + " -target " + parse(t_name).name end
+    for a in rest is
+        cmd = cmd + " " + nb_util::q(a)
+    end
+    return nb_util::exec(cmd)
+end
