@@ -1,0 +1,35 @@
+use "bit -> nidus" from "nidus"
+
+extern static [c] is
+    fn exit(code: int)
+end
+
+pub fn die(code: string, msg: string, help: string) is
+    let mut d: nidus::diagnostic::Diagnostic = nidus::error(msg)
+    d = d.with_code("bytes::" + code)
+    if help != "" is
+        d = d.with_help(help)
+    end
+    nidus::report(d)
+    exit(1)
+end
+
+;; Blad wskazujacy konkretne miejsce w pliku manifestu.
+pub fn die_at(code: string, msg: string, file: string, src: string, offset: int, len: int, help: string) is
+    let mut d: nidus::diagnostic::Diagnostic = nidus::error(msg)
+    d = d.with_code("bytes::" + code)
+    d = d.with_source(file, src)
+    d = d.with_label(nidus::primary_label(offset, len, "tutaj"))
+    if help != "" is
+        d = d.with_help(help)
+    end
+    nidus::report(d)
+    exit(1)
+end
+
+pub fn warn_at(msg: string, file: string, src: string, offset: int, len: int) is
+    let mut d: nidus::diagnostic::Diagnostic = nidus::warning(msg)
+    d = d.with_source(file, src)
+    d = d.with_label(nidus::primary_label(offset, len, "tutaj"))
+    nidus::report(d)
+end
