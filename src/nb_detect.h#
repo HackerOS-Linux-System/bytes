@@ -1,0 +1,127 @@
+use "std -> fs" from "fs"
+mod nb_manifest
+mod nb_hk
+mod nb_util
+mod nb_diag
+
+pub struct Detected is
+    pub lang:   string   ;; "hsharp" | "hackerscript"
+    pub entry:  string   ;; wzgledem korzenia, "" gdy brak
+    pub reason: string
+end
+
+pub fn normalize(l: string) -> string is
+    let s: string = string_lower(string_trim(l))
+    if s == "h#" || s == "hsharp" || s == "h-sharp" is return "hsharp" end
+    if s == "hs" || s == "hcs" || s == "hackerscript" is return "hackerscript" end
+    return ""
+end
+
+pub fn pretty(lang: string) -> string is
+    if lang == "hsharp" is return "H#" end
+    return "HackerScript"
+end
+
+fn count(root: string, ext: string) -> int is
+    let mut n: int = 0
+    for dir in ["src", "cmd", "lib", "tests"] is
+        let full: string = root + "/" + dir
+        if fs::is_dir(full) is
+            for f in fs::walk(full) is
+                if string_ends_with(f, ext) is n = n + 1 end
+            end
+        end
+    end
+    for f in fs::list_dir(root) is
+        if string_ends_with(f, ext) is n = n + 1 end
+    end
+    return n
+end
+
+fn first_existing(root: string, cands: [string]) -> string is
+    for c in cands is
+        if fs::is_file(root + "/" + c) is return c end
+    end
+    return ""
+end
+
+pub fn entry_for(root: string, lang: string, name: string) -> string is
+    if lang == "hsharp" is
+        let e: string = first_existing(root, ["src/main.h#", "main.h#", "src/lib.h#", "lib.h#", name + ".h#"])
+        return e
+    end
+    return first_existing(root, ["cmd/main.hcs", "src/main.hcs", "main.hcs", "lib/mod.hcs", "lib/lib.hcs", name + ".hcs"])
+end
+
+;; Heurystyka tresci dla pliku bez rozpoznanego rozszerzenia.
+pub fn sniff(text: string) -> string is
+    let mut hs: int = 0
+    let mut hsc: int = 0
+    for raw in string_split(text, "\n") is
+        let l: string = string_trim(raw)
+        if l == "end" is hs = hs + 1 end
+        if string_starts_with(l, "fn ") && string_ends_with(l, " is") is hs = hs + 3 end
+        if string_starts_with(l, "use \"") is hs = hs + 2 end
+        if string_starts_with(l, "fun ") || string_starts_with(l, "pub fun ") is hsc = hsc + 3 end
+        if string_starts_with(l, "get <") || string_starts_with(l, "get lib::") is hsc = hsc + 3 end
+        if l == "]" is hsc = hsc + 1 end
+    end
+    if hs > hsc is return "hsharp" end
+    if hsc > hs is return "hackerscript" end
+    return ""
+end
+
+;; Kolejnosc: --lang, manifest, pliki wejsciowe, liczba plikow, cechy manifestu.
+pub fn detect(p: nb_manifest::Project, forced: string) -> Detected is
+    let mut lang: string = ""
+    let mut reason: string = ""
+    if forced != "" is
+        lang = normalize(forced)
+        reason = "opcja --lang"
+        if lang == "" is nb_diag::die("detect::lang", "nieznany jezyk: " + forced, "dostepne: h#, hs") end
+    end
+    if lang == "" && p.lang != "" && string_lower(p.lang) != "auto" is
+        lang = normalize(p.lang)
+        reason = "pole lang w manifescie"
+        if lang == "" is nb_diag::die("detect::lang", "nieznany jezyk w manifescie: " + p.lang, "dostepne: h#, hs, auto") end
+    end
+    if lang == "" && p.entry != "" is
+        if string_ends_with(p.entry, ".h#") is lang = "hsharp" end
+        if string_ends_with(p.entry, ".hcs") is lang = "hackerscript" end
+        reason = "rozszerzenie pliku wejsciowego"
+    end
+    if lang == "" is
+        let a: string = entry_for(p.root, "hsharp", p.name)
+        let b: string = entry_for(p.root, "hackerscript", p.name)
+        if a != "" && b == "" is
+            lang = "hsharp"
+            reason = "znaleziono " + a
+        elsif b != "" && a == "" is
+            lang = "hackerscript"
+            reason = "znaleziono " + b
+        end
+    end
+    if lang == "" is
+        let a: int = count(p.root, ".h#")
+        let b: int = count(p.root, ".hcs")
+        if a > b is
+            lang = "hsharp"
+        elsif b > a is
+            lang = "hackerscript"
+        end
+        reason = "przewaga plikow zrodlowych (" + to_string(a) + " .h#, " + to_string(b) + " .hcs)"
+        if a == b && a > 0 is
+            nb_diag::die("detect::ambiguous", "tyle samo plikow H# i HackerScript", "dodaj `-> lang => h#` lub `-> lang => hs` w [package]")
+        end
+    end
+    if lang == "" && array_len(nb_hk::children(p.doc, "toolchain")) == 1 is
+        lang = normalize(nb_hk::children(p.doc, "toolchain")[0])
+        reason = "sekcja [toolchain]"
+    end
+    if lang == "" is
+        nb_diag::die("detect::none", "nie widze tu kodu H# ani HackerScript", "uruchom `bytes new nazwa` albo podaj --lang h# | hs")
+    end
+    let mut entry: string = p.entry
+    if entry == "" is entry = entry_for(p.root, lang, p.name) end
+    return Detected { lang: lang, entry: entry, reason: reason }
+end
