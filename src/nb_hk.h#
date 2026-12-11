@@ -1,0 +1,134 @@
+use "std -> fs" from "fs"
+mod nb_diag
+mod nb_util
+
+pub struct Entry is
+    pub path:   string
+    pub value:  string
+    pub offset: int
+    pub len:    int
+end
+
+pub struct Doc is
+    pub file:    string
+    pub src:     string
+    pub entries: [Entry]
+end
+
+fn strip_comment(line: string) -> string is
+    let t: string = string_trim(line)
+    if string_starts_with(t, "!") || string_starts_with(t, ";;") is return "" end
+    return t
+end
+
+pub fn unquote(v: string) -> string is
+    let s: string = string_trim(v)
+    let n: int = string_len(s)
+    if n >= 2 && string_starts_with(s, "\"") && string_ends_with(s, "\"") is
+        return s[1..n - 1]
+    end
+    return s
+end
+
+;; "[a, b]" albo "a b" -> ["a", "b"]
+pub fn list(v: string) -> [string] is
+    let mut s: string = string_trim(v)
+    let mut out: [string] = []
+    if s == "" is return out end
+    if string_starts_with(s, "[") && string_ends_with(s, "]") is
+        s = s[1..string_len(s) - 1]
+    end
+    for part in string_split(s, ",") is
+        let item: string = unquote(part)
+        if item != "" is out = array_push(out, item) end
+    end
+    return out
+end
+
+pub fn parse_text(file: string, src: string) -> Doc is
+    let mut entries: [Entry] = []
+    let mut section: string = ""
+    let mut stack: [string] = []
+    let mut offset: int = 0
+    for raw in string_split(src, "\n") is
+        let start: int = offset
+        offset = offset + string_len(raw) + 1
+        let line: string = strip_comment(raw)
+        if line == "" is
+            ;; pusta linia lub komentarz
+        elsif string_starts_with(line, "[") is
+            if !string_ends_with(line, "]") is
+                nb_diag::die_at("hk::section", "niezamknieta nazwa sekcji", file, src, start, string_len(raw), "dopisz ] na koncu linii")
+            end
+            section = string_trim(line[1..string_len(line) - 1])
+            stack = []
+        elsif string_starts_with(line, "-") is
+            let mut depth: int = 0
+            while depth < string_len(line) && line[depth..depth + 1] == "-" is
+                depth = depth + 1
+            end
+            if depth >= string_len(line) || line[depth..depth + 1] != ">" is
+                nb_diag::die_at("hk::arrow", "oczekiwano strzalki ->", file, src, start, string_len(raw), "uzyj `-> klucz => wartosc` lub `--> klucz => wartosc`")
+            end
+            if section == "" is
+                nb_diag::die_at("hk::orphan", "wpis poza sekcja", file, src, start, string_len(raw), "dodaj naglowek, np. [package]")
+            end
+            if depth > array_len(stack) + 1 is
+                nb_diag::die_at("hk::depth", "zbyt glebokie zagniezdzenie", file, src, start, string_len(raw), "kazdy poziom to jeden myslnik wiecej niz rodzic")
+            end
+            let body: string = string_trim(line[depth + 1..string_len(line)])
+            let mut key: string = body
+            let mut value: string = ""
+            let parts: [string] = string_split(body, "=>")
+            if array_len(parts) > 1 is
+                key = string_trim(parts[0])
+                let skip: int = string_len(parts[0]) + 2
+                value = unquote(body[skip..string_len(body)])
+            end
+            if key == "" is
+                nb_diag::die_at("hk::key", "pusty klucz", file, src, start, string_len(raw), "")
+            end
+            let mut next: [string] = []
+            let mut i: int = 0
+            while i < depth - 1 is
+                next = array_push(next, stack[i])
+                i = i + 1
+            end
+            next = array_push(next, key)
+            stack = next
+            entries = array_push(entries, Entry { path: section + "/" + nb_util::glue(stack, "/"), value: value, offset: start, len: string_len(raw) })
+        else
+            nb_diag::die_at("hk::syntax", "nierozpoznana linia", file, src, start, string_len(raw), "linie to [sekcja], -> wpis albo ! komentarz")
+        end
+    end
+    return Doc { file: file, src: src, entries: entries }
+end
+
+pub fn load(path: string) -> Doc is
+    return parse_text(path, fs::read(path))
+end
+
+pub fn get(d: Doc, path: string) -> string is
+    for e in d.entries is
+        if e.path == path is return e.value end
+    end
+    return ""
+end
+
+;; Nazwy bezposrednich dzieci danej sciezki, w kolejnosci z pliku.
+pub fn children(d: Doc, prefix: string) -> [string] is
+    let p: string = prefix + "/"
+    let mut out: [string] = []
+    for e in d.entries is
+        if string_starts_with(e.path, p) is
+            let rest: string = e.path[string_len(p)..string_len(e.path)]
+            let first: string = string_split(rest, "/")[0]
+            let mut seen: bool = false
+            for o in out is
+                if o == first is seen = true end
+            end
+            if !seen is out = array_push(out, first) end
+        end
+    end
+    return out
+end
