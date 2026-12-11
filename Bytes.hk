@@ -1,0 +1,15 @@
+[package]
+-> name => bytes
+-> version => 0.1.0
+-> description => Menedzer pakietow H# i HackerScript z cross-kompilacja
+-> lang => h#
+
+[dependencies]
+-> colors => newest
+-> progress-bar => newest
+-> nidus => newest
+-> git => newest
+-> container => newest
+
+[cross]
+-> targets => [x86_64-linux-musl, aarch64-linux-musl, riscv64-linux-musl, aarch64-macos]
