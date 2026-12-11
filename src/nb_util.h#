@@ -1,0 +1,102 @@
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+use "std -> os" from "os"
+
+extern static [c] is
+    fn system(command: string) -> int
+end
+
+;; Cytowanie argumentu dla sh.
+pub fn q(s: string) -> string is
+    return "'" + string_replace(s, "'", "'\\''") + "'"
+end
+
+;; Kod wyjscia polecenia (system() zwraca status z wait()).
+pub fn exec(cmd: string) -> int is
+    let raw: int = system(cmd)
+    if raw == 0 is return 0 end
+    let code: int = raw / 256
+    if code == 0 is return 128 + raw end
+    return code
+end
+
+pub fn capture(cmd: string) -> string is
+    return string_trim(shell(cmd))
+end
+
+pub fn which(name: string) -> string is
+    return capture("command -v " + q(name) + " 2>/dev/null")
+end
+
+pub fn has(name: string) -> bool is
+    return which(name) != ""
+end
+
+pub fn join(a: string, b: string) -> string is
+    if a == "" is return b end
+    if string_ends_with(a, "/") is return a + b end
+    return a + "/" + b
+end
+
+pub fn mkdirs(path: string) is
+    let _ = exec("mkdir -p " + q(path))
+end
+
+pub fn home() -> string is
+    let h: string = env::get("BYTES_HOME")
+    if h != "" is return h end
+    let u: string = env::get("HOME")
+    if u != "" is return u + "/.bytes" end
+    return env::get("USERPROFILE") + "/.bytes"
+end
+
+pub fn host_os() -> string is
+    let u: string = string_lower(capture("uname -s 2>/dev/null"))
+    if u == "darwin" is return "macos" end
+    if string_starts_with(u, "mingw") || string_starts_with(u, "msys") || string_starts_with(u, "cygwin") is
+        return "windows"
+    end
+    if u == "" is return os::platform() end
+    return u
+end
+
+pub fn host_arch() -> string is
+    let a: string = capture("uname -m 2>/dev/null")
+    if a == "arm64" is return "aarch64" end
+    if a == "amd64" is return "x86_64" end
+    if a == "" is return os::arch() end
+    return a
+end
+
+pub fn read_or(path: string, fallback: string) -> string is
+    if fs::is_file(path) is return fs::read(path) end
+    return fallback
+end
+
+pub fn is_int(s: string) -> bool is
+    if s == "" is return false end
+    let mut i: int = 0
+    while i < string_len(s) is
+        if !string_contains("0123456789", s[i..i + 1]) is return false end
+        i = i + 1
+    end
+    return true
+end
+
+pub fn contains(xs: [string], x: string) -> bool is
+    for v in xs is
+        if v == x is return true end
+    end
+    return false
+end
+
+pub fn glue(xs: [string], sep: string) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < array_len(xs) is
+        if i > 0 is out = out + sep end
+        out = out + xs[i]
+        i = i + 1
+    end
+    return out
+end
