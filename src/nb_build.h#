@@ -1,0 +1,335 @@
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+mod nb_util
+mod nb_ui
+mod nb_diag
+mod nb_tool
+mod nb_cross
+mod nb_manifest
+mod nb_detect
+mod nb_hk
+mod nb_deps
+
+pub struct BuildOpts is
+    pub target:   string
+    pub release:  bool
+    pub output:   string
+    pub backend:  string   ;; "" | zig
+    pub features: string
+    pub verbose:  bool
+end
+
+fn toolchain_req(p: nb_manifest::Project, lang: string) -> string is
+    if lang == "hsharp" is
+        let a: string = nb_hk::get(p.doc, "toolchain/h#")
+        if a != "" is return a end
+        let b: string = nb_hk::get(p.doc, "toolchain/hsharp")
+        if b != "" is return b end
+        return ""
+    end
+    let a: string = nb_hk::get(p.doc, "toolchain/hackerscript")
+    if a != "" is return a end
+    return nb_hk::get(p.doc, "toolchain/hs")
+end
+
+pub fn compiler(p: nb_manifest::Project, lang: string) -> nb_tool::Tool is
+    let t: nb_tool::Tool = nb_tool::require(lang, toolchain_req(p, lang))
+    if lang == "hsharp" is env::set("HSHARP_STD_DIR", t.std_dir) end
+    return t
+end
+
+fn need_entry(d: nb_detect::Detected) is
+    if d.entry == "" is
+        nb_diag::die("build::entry", "brak pliku wejsciowego", "src/main.h# lub cmd/main.hcs, albo [layout] -> entry => plik")
+    end
+end
+
+fn in_root(p: nb_manifest::Project, cmd: string) -> int is
+    ;; BIT_LIBS: dzieki temu H#/hackerc widza zaleznosci takze w projekcie z samym Bytes.hk
+    env::set("BIT_LIBS", p.root + "/cache/libs")
+    return nb_util::exec("cd " + nb_util::q(p.root) + " && " + cmd)
+end
+
+pub fn hook(p: nb_manifest::Project, name: string) is
+    let cmd: string = nb_hk::get(p.doc, "hooks/" + name)
+    if cmd == "" is return end
+    nb_ui::info("hook " + name + ": " + cmd)
+    if in_root(p, cmd) != 0 is
+        nb_diag::die("hooks::failed", "hook " + name + " zakonczyl sie bledem", cmd)
+    end
+end
+
+fn out_path(p: nb_manifest::Project, t: nb_cross::Target, o: BuildOpts) -> string is
+    if o.output != "" is return o.output end
+    let mut mode: string = "debug"
+    if o.release is mode = "release" end
+    return "build/" + t.name + "/" + mode + "/" + nb_cross::exe(t, p.name)
+end
+
+fn is_lib(entry: string) -> bool is
+    return string_ends_with(entry, "lib.h#") || string_ends_with(entry, "mod.hcs") || string_ends_with(entry, "lib.hcs")
+end
+
+;; Pobiera zaleznosci i (dla H#) buduje ich .hlib.
+fn prepare(p: nb_manifest::Project, lang: string) is
+    let names: [string] = nb_deps::ensure(p)
+    if lang == "hsharp" && array_len(names) > 0 is
+        let c: nb_tool::Tool = compiler(p, lang)
+        env::set("BIT_LIBS", p.root + "/cache/libs")
+        nb_deps::build_libs(p, c.cmd, names)
+    end
+end
+
+;; --- H# natywnie ---------------------------------------------------------
+
+fn hsharp_native(p: nb_manifest::Project, d: nb_detect::Detected, o: BuildOpts, out: string) -> int is
+    let c: nb_tool::Tool = compiler(p, "hsharp")
+    let mut cmd: string = c.cmd + " compile " + nb_util::q(d.entry) + " -o " + nb_util::q(out)
+    if o.release is cmd = cmd + " --release" end
+    if p.edition != "" is cmd = cmd + " --edition " + nb_util::q(p.edition) end
+    if o.features != "" is cmd = cmd + " --features " + nb_util::q(o.features) end
+    return in_root(p, cmd)
+end
+
+;; --- H# przez zig c++ ----------------------------------------------------
+
+;; Nazwy funkcji programu, ktore runtime definiuje ponownie.
+fn rename_header(cpp: string) -> string is
+    let mut seen: [string] = []
+    let mut out: string = "#define main hsh_rt_unused_main\n"
+    let names: string = nb_util::capture("grep -oE '\\bf_[A-Za-z0-9_]+\\(' " + nb_util::q(cpp) + " | tr -d '(' | sort -u")
+    for n in string_split(names, "\n") is
+        if n != "" is out = out + "#define " + n + " rt_" + n + "\n" end
+    end
+    return out
+end
+
+fn patch_runtime(dir: string, os: string) is
+    for f in ["hsharp_runtime.cpp", "hsharp_rt.hpp", "app.cpp"] is
+        let path: string = dir + "/" + f
+        if fs::is_file(path) is
+            let mut s: string = fs::read(path)
+            if os == "macos" || os == "freebsd" is
+                s = string_replace(s, "__asm__(\"secure_getenv\")", "__asm__(\"getenv\")")
+                s = string_replace(s, "__errno_location", "__error")
+            end
+            if os == "macos" is
+                s = string_replace(s, "__asm__(\"", "__asm__(\"_")
+            end
+            let _ = fs::write(path, s)
+        end
+    end
+end
+
+fn hsharp_zig(p: nb_manifest::Project, d: nb_detect::Detected, o: BuildOpts, t: nb_cross::Target, out: string) -> int is
+    if t.os == "windows" is
+        nb_diag::die("cross::hsharp-windows", "H# 1.0 nie potrafi budowac programow dla Windows", "runtime H# uzywa API POSIX. Zbuduj dla linux i uruchom w WSL. HackerScript da sie cross-kompilowac na Windows.")
+    end
+    let c: nb_tool::Tool = compiler(p, "hsharp")
+    let zig: nb_tool::Tool = nb_tool::require("zig", nb_hk::get(p.doc, "toolchain/zig"))
+    let work: string = p.root + "/cache/cross/" + t.name
+    nb_util::mkdirs(work)
+    nb_ui::progress(0, 3, "H# -> C++")
+    let mut emit: string = c.cmd + " compile " + nb_util::q(d.entry) + " --emit-cpp -o " + nb_util::q(work + "/app")
+    if o.features != "" is emit = emit + " --features " + nb_util::q(o.features) end
+    let log: string = work + "/log.txt"
+    if in_root(p, emit + " > " + nb_util::q(log) + " 2>&1") != 0 is
+        nb_ui::progress_end()
+        let _ = nb_util::exec("cat " + nb_util::q(log))
+        return 1
+    end
+    patch_runtime(work, t.os)
+    let _ = fs::write(work + "/rt_rename.h", rename_header(work + "/app.cpp"))
+    let mut flags: string = " -target " + t.name + " -std=gnu++17 -w -fwrapv -fno-strict-aliasing -ffunction-sections -fdata-sections -I " + nb_util::q(work)
+    if o.release is flags = flags + " -O2" else flags = flags + " -O1" end
+    nb_ui::progress(1, 3, "runtime " + t.name)
+    let rt: string = zig.cmd + " c++" + flags + " -include " + nb_util::q(work + "/rt_rename.h") + " -c " + nb_util::q(work + "/hsharp_runtime.cpp") + " -o " + nb_util::q(work + "/rt.o")
+    if nb_util::exec(rt + " > " + nb_util::q(log) + " 2>&1") != 0 is
+        nb_ui::progress_end()
+        let _ = nb_util::exec("head -n 20 " + nb_util::q(log))
+        return 1
+    end
+    nb_ui::progress(2, 3, "linkowanie " + t.name)
+    let mut link: string = zig.cmd + " c++" + flags + " " + nb_util::q(work + "/app.cpp") + " " + nb_util::q(work + "/rt.o")
+    if t.os == "macos" is link = link + " -Wl,-dead_strip" else link = link + " -Wl,--gc-sections" end
+    if o.release is link = link + " -s" end
+    let extra: string = nb_hk::get(p.doc, "cross/" + t.name + "/flags")
+    if extra != "" is link = link + " " + extra end
+    link = link + " -o " + nb_util::q(out)
+    if in_root(p, link + " > " + nb_util::q(log) + " 2>&1") != 0 is
+        nb_ui::progress_end()
+        let _ = nb_util::exec("head -n 20 " + nb_util::q(log))
+        return 1
+    end
+    nb_ui::progress(3, 3, t.name)
+    nb_ui::progress_end()
+    return 0
+end
+
+;; --- HackerScript --------------------------------------------------------
+
+fn env_name(triple: string) -> string is
+    return string_replace(triple, "-", "_")
+end
+
+fn hs_build(p: nb_manifest::Project, d: nb_detect::Detected, o: BuildOpts, t: nb_cross::Target, cross: bool, out: string) -> int is
+    let c: nb_tool::Tool = compiler(p, "hackerscript")
+    if !nb_util::has("cargo") is
+        nb_diag::die("build::cargo", "HackerScript potrzebuje cargo (Rust)", "zainstaluj Rust: https://rustup.rs")
+    end
+    let crate: string = "cache/hs/" + t.name
+    let mut gen: string = c.cmd + " build " + nb_util::q(d.entry) + " -o " + nb_util::q(crate)
+    if is_lib(d.entry) is gen = gen + " --lib" end
+    let code: int = in_root(p, gen)
+    if code != 0 is return code end
+    let mut prefix: string = "CARGO_TARGET_DIR=" + nb_util::q(p.root + "/cache/cargo") + " "
+    let mut cargo: string = "cargo build --manifest-path " + nb_util::q(crate + "/Cargo.toml")
+    let mut mode: string = "debug"
+    if o.release is
+        cargo = cargo + " --release"
+        mode = "release"
+    end
+    if o.features != "" is cargo = cargo + " --features " + nb_util::q(o.features) end
+    let mut sub: string = mode
+    if cross is
+        let zig: nb_tool::Tool = nb_tool::require("zig", nb_hk::get(p.doc, "toolchain/zig"))
+        if nb_util::has("rustup") && nb_util::exec("rustup target add " + t.rust) != 0 is
+            nb_diag::die("cross::rustup", "rustup nie dodal celu " + t.rust, "sprawdz siec / wersje Rust")
+        end
+        let cc: string = nb_cross::wrapper(zig, t, "cc")
+        let up: string = string_upper(env_name(t.rust))
+        prefix = prefix + "CARGO_TARGET_" + up + "_LINKER=" + nb_util::q(cc) + " "
+        prefix = prefix + "CC_" + env_name(t.rust) + "=" + nb_util::q(cc) + " "
+        prefix = prefix + "CXX_" + env_name(t.rust) + "=" + nb_util::q(nb_cross::wrapper(zig, t, "c++")) + " "
+        prefix = prefix + "AR_" + env_name(t.rust) + "=" + nb_util::q(nb_cross::wrapper(zig, t, "ar")) + " "
+        ;; zig dostarcza wlasne crt — bez tego musl dubluje _start
+        if string_ends_with(t.name, "musl") is prefix = prefix + "RUSTFLAGS='-C link-self-contained=no' " end
+        cargo = cargo + " --target " + t.rust
+        sub = t.rust + "/" + mode
+    end
+    let rc: int = in_root(p, prefix + cargo)
+    if rc != 0 is return rc end
+    if is_lib(d.entry) is return 0 end
+    let bin: string = p.root + "/cache/cargo/" + sub + "/" + nb_cross::exe(t, "hackerscript_app")
+    return in_root(p, "cp " + nb_util::q(bin) + " " + nb_util::q(out))
+end
+
+;; --- polecenia -----------------------------------------------------------
+
+;; Zwraca sciezke do artefaktu (wzgledem korzenia).
+pub fn build(p: nb_manifest::Project, d: nb_detect::Detected, o: BuildOpts) -> string is
+    need_entry(d)
+    prepare(p, d.lang)
+    let host: nb_cross::Target = nb_cross::host()
+    let mut t: nb_cross::Target = host
+    if o.target != "" is t = nb_cross::parse(o.target) end
+    let cross: bool = o.target != "" && o.target != "native"
+    let out: string = out_path(p, t, o)
+    let parts: [string] = string_split(out, "/")
+    if array_len(parts) > 1 is
+        let _ = in_root(p, "mkdir -p \"$(dirname " + nb_util::q(out) + ")\"")
+    end
+    nb_ui::head(nb_detect::pretty(d.lang) + " " + p.name + " " + p.version + nb_ui::dim("  [" + d.reason + "] -> " + t.name))
+    hook(p, "pre-build")
+    let mut rc: int = 0
+    if d.lang == "hsharp" is
+        if is_lib(d.entry) is
+            rc = in_root(p, compiler(p, "hsharp").cmd + " compile " + nb_util::q(d.entry) + " --lib -o " + nb_util::q(out + ".hlib"))
+        elsif cross || o.backend == "zig" || !(nb_util::has("g++") || nb_util::has("c++")) is
+            rc = hsharp_zig(p, d, o, t, out)
+        else
+            rc = hsharp_native(p, d, o, out)
+        end
+    else
+        rc = hs_build(p, d, o, t, cross, out)
+    end
+    if rc != 0 is
+        hook(p, "on-failure")
+        nb_diag::die("build::failed", "budowanie nie powiodlo sie (" + t.name + ")", "szczegoly powyzej")
+    end
+    hook(p, "post-build")
+    nb_ui::ok("gotowe: " + out)
+    return out
+end
+
+pub fn run(p: nb_manifest::Project, d: nb_detect::Detected, o: BuildOpts, rest: [string]) -> int is
+    if o.target != "" is nb_diag::die("run::cross", "run dziala tylko natywnie", "uzyj `bytes build --target ...`") end
+    if is_lib(d.entry) is nb_diag::die("run::lib", "biblioteki nie da sie uruchomic", "bytes test") end
+    let out: string = build(p, d, o)
+    let mut cmd: string = out
+    if !string_starts_with(out, "/") is cmd = "./" + out end
+    cmd = nb_util::q(cmd)
+    for a in rest is
+        cmd = cmd + " " + nb_util::q(a)
+    end
+    hook(p, "pre-run")
+    return in_root(p, cmd)
+end
+
+fn sources(p: nb_manifest::Project, lang: string, dirs: [string]) -> [string] is
+    let mut ext: string = ".h#"
+    if lang == "hackerscript" is ext = ".hcs" end
+    let mut out: [string] = []
+    for dir in dirs is
+        let full: string = p.root + "/" + dir
+        if fs::is_dir(full) is
+            for f in fs::walk(full) is
+                if string_ends_with(f, ext) is out = array_push(out, f) end
+            end
+        end
+    end
+    return out
+end
+
+pub fn check(p: nb_manifest::Project, d: nb_detect::Detected) -> int is
+    need_entry(d)
+    prepare(p, d.lang)
+    let c: nb_tool::Tool = compiler(p, d.lang)
+    return in_root(p, c.cmd + " check " + nb_util::q(d.entry))
+end
+
+pub fn test(p: nb_manifest::Project, d: nb_detect::Detected) -> int is
+    prepare(p, d.lang)
+    let c: nb_tool::Tool = compiler(p, d.lang)
+    let files: [string] = sources(p, d.lang, ["tests"])
+    if array_len(files) == 0 is
+        nb_ui::warn("brak testow w tests/")
+        return 0
+    end
+    hook(p, "pre-test")
+    let mut failed: int = 0
+    for f in files is
+        let mut verb: string = " test "
+        if d.lang == "hackerscript" is verb = " run " end
+        if in_root(p, c.cmd + verb + nb_util::q(f)) != 0 is
+            nb_ui::fail(f)
+            failed = failed + 1
+        else
+            nb_ui::ok(f)
+        end
+    end
+    hook(p, "post-test")
+    if failed > 0 is return 1 end
+    return 0
+end
+
+pub fn fmt(p: nb_manifest::Project, d: nb_detect::Detected, only_check: bool) -> int is
+    if d.lang != "hsharp" is
+        nb_ui::warn("HackerScript nie ma formatera w hackerc — pomijam")
+        return 0
+    end
+    let c: nb_tool::Tool = compiler(p, d.lang)
+    let mut bad: int = 0
+    for f in sources(p, d.lang, ["src", "tests"]) is
+        let mut cmd: string = c.cmd + " fmt " + nb_util::q(f)
+        if only_check is cmd = cmd + " --check" end
+        if in_root(p, cmd) != 0 is bad = 1 end
+    end
+    return bad
+end
+
+pub fn clean(p: nb_manifest::Project) is
+    fs::rmdir_all(p.root + "/build")
+    fs::rmdir_all(p.root + "/cache")
+    nb_ui::ok("usunieto build/ i cache/")
+end
