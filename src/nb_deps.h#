@@ -1,0 +1,252 @@
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+use "bit -> git" from "hgit"
+mod nb_util
+mod nb_ui
+mod nb_diag
+mod nb_tool
+mod nb_manifest
+mod nb_hk
+mod nb_semver
+
+pub struct Lib is
+    pub name:    string
+    pub desc:    string
+    pub git:     string
+    pub version: string
+end
+
+fn index_url() -> string is
+    let u: string = env::get("BYTES_INDEX")
+    if u != "" is return u end
+    return "https://raw.githubusercontent.com/bit-io/bit/main/index/repository.json"
+end
+
+fn index_file() -> string is
+    return nb_util::home() + "/index.json"
+end
+
+pub fn refresh_index() is
+    nb_util::mkdirs(nb_util::home())
+    if !nb_tool::download(index_url(), index_file(), "indeks bibliotek") is
+        nb_diag::die("deps::index", "nie moge pobrac indeksu", index_url())
+    end
+    nb_ui::ok("indeks zaktualizowany")
+end
+
+fn field(obj: string, key: string) -> string is
+    let a: [string] = string_split(obj, "\"" + key + "\"")
+    if array_len(a) < 2 is return "" end
+    let b: [string] = string_split(a[1], "\"")
+    if array_len(b) < 2 is return "" end
+    return b[1]
+end
+
+pub fn index() -> [Lib] is
+    if !fs::is_file(index_file()) is refresh_index() end
+    let mut out: [Lib] = []
+    for chunk in string_split(fs::read(index_file()), "}") is
+        let name: string = field(chunk, "name")
+        let mut git: string = field(chunk, "target")
+        if git == "" is git = field(chunk, "git") end
+        if git == "" is git = field(chunk, "repository") end
+        if git == "" is git = field(chunk, "url") end
+        if name != "" && git != "" is
+            out = array_push(out, Lib { name: name, desc: field(chunk, "description"), git: git, version: field(chunk, "version") })
+        end
+    end
+    return out
+end
+
+pub fn find(name: string) -> Lib is
+    for l in index() is
+        if l.name == name is return l end
+    end
+    return Lib { name: "", desc: "", git: "", version: "" }
+end
+
+fn need_git() is
+    if !nb_util::has("git") is nb_diag::die("deps::git", "do pobierania zaleznosci potrzebny jest git", "zainstaluj git") end
+end
+
+;; Commit HEAD: najpierw bit.io/git, dla spakowanych refow systemowy git.
+fn head_commit(dir: string) -> string is
+    match hgit::refs::head_oid(dir + "/.git") is
+        hgit::error::GitResult::Ok(o)  => return o.hex()
+        hgit::error::GitResult::Err(_) => return nb_util::capture("git -C " + nb_util::q(dir) + " rev-parse HEAD")
+    end
+    return ""
+end
+
+;; Klonuje do ~/.bytes/store/<nazwa>/<commit> i zwraca katalog.
+fn fetch(name: string, url: string, rev: string) -> string is
+    need_git()
+    if string_starts_with(url, "-") || string_starts_with(rev, "-") || string_starts_with(url, "ext::") is
+        nb_diag::die("deps::url", "podejrzany adres lub rewizja dla " + name, url)
+    end
+    let store: string = nb_util::home() + "/store/" + name
+    nb_util::mkdirs(store)
+    if rev != "" && fs::is_dir(store + "/" + rev) is return store + "/" + rev end
+    let tmp: string = store + "/.tmp"
+    fs::rmdir_all(tmp)
+    nb_ui::info("pobieram " + name + " z " + url)
+    let mut cmd: string = "git clone -q "
+    if rev == "" is cmd = cmd + "--depth 1 " end
+    cmd = cmd + "-- " + nb_util::q(url) + " " + nb_util::q(tmp)
+    if nb_util::exec(cmd) != 0 is nb_diag::die("deps::clone", "klonowanie " + name + " nieudane", url) end
+    if rev != "" && nb_util::exec("git -C " + nb_util::q(tmp) + " checkout -q " + nb_util::q(rev)) != 0 is
+        nb_diag::die("deps::rev", "brak rewizji " + rev + " w " + name, url)
+    end
+    let commit: string = head_commit(tmp)
+    let dest: string = store + "/" + commit
+    if fs::is_dir(dest) is
+        fs::rmdir_all(tmp)
+    else
+        fs::rename(tmp, dest)
+    end
+    return dest
+end
+
+fn locked(p: nb_manifest::Project, name: string) -> string is
+    for line in string_split(nb_util::read_or(p.root + "/Bytes.lock", ""), "\n") is
+        let w: [string] = string_split(line, " ")
+        if array_len(w) == 3 && w[0] == name is return line end
+    end
+    return ""
+end
+
+;; Kopiuje zaleznosc do cache/libs (bez .git i starych artefaktow).
+fn link(p: nb_manifest::Project, name: string, from: string) is
+    let libs: string = p.root + "/cache/libs"
+    nb_util::mkdirs(libs)
+    let dest: string = libs + "/" + name
+    let cmd: string = "rm -rf " + nb_util::q(dest) + " && cp -R " + nb_util::q(from) + " " + nb_util::q(dest) + " && rm -rf " + nb_util::q(dest + "/.git") + " " + nb_util::q(dest + "/cache") + " " + nb_util::q(dest + "/.bit") + " " + nb_util::q(dest + "/selftest") + " " + nb_util::q(dest + "/examples") + " " + nb_util::q(dest + "/tests")
+    if nb_util::exec(cmd) != 0 is
+        nb_diag::die("deps::link", "nie moge skopiowac " + name, from)
+    end
+end
+
+;; H# linkuje biblioteki jako <nazwa>.hlib — budujemy je, zaleznosci przed zalezacymi.
+pub fn build_libs(p: nb_manifest::Project, hsharp: string, names: [string]) is
+    let mut i: int = array_len(names) - 1
+    let total: int = array_len(names)
+    while i >= 0 is
+        let dir: string = p.root + "/cache/libs/" + names[i]
+        if fs::is_file(dir + "/src/lib.h#") && !fs::is_file(dir + "/" + names[i] + ".hlib") is
+            nb_ui::progress(total - i - 1, total, "biblioteka " + names[i])
+            let log: string = dir + "/build.log"
+            let cmd: string = "cd " + nb_util::q(dir) + " && " + hsharp + " lib build src/lib.h# -o " + nb_util::q(names[i] + ".hlib") + " > " + nb_util::q(log) + " 2>&1"
+            if nb_util::exec(cmd) != 0 is
+                nb_ui::progress_end()
+                let _ = nb_util::exec("head -n 30 " + nb_util::q(log))
+                nb_diag::die("deps::build", "nie buduje sie biblioteka " + names[i], log)
+            end
+        end
+        i = i - 1
+    end
+    if total > 0 is
+        nb_ui::progress(total, total, "biblioteki")
+        nb_ui::progress_end()
+    end
+end
+
+;; Rozwiazuje zaleznosci (rowniez przechodnie) i zapisuje Bytes.lock.
+pub fn ensure(p: nb_manifest::Project) -> [string] is
+    let mut queue: [nb_manifest::Dep] = nb_manifest::deps(p)
+    let mut done: [string] = []
+    if array_len(queue) == 0 is return done end
+    let mut bases: [string] = []
+    for _d in queue is
+        bases = array_push(bases, p.root)
+    end
+    let mut lock: string = "# Bytes.lock — generowany automatycznie\n"
+    let mut i: int = 0
+    while i < array_len(queue) is
+        let d: nb_manifest::Dep = queue[i]
+        let base: string = bases[i]
+        i = i + 1
+        if !nb_util::contains(done, d.name) is
+            done = array_push(done, d.name)
+            let mut dir: string = ""
+            if d.path != "" is
+                dir = d.path
+                if !string_starts_with(dir, "/") is dir = base + "/" + dir end
+                if !fs::is_dir(dir) is nb_diag::die("deps::path", "brak katalogu zaleznosci " + d.name, dir) end
+                lock = lock + d.name + " path " + d.path + "\n"
+            else
+                let mut url: string = d.git
+                let mut rev: string = d.rev
+                if url == "" is
+                    let l: Lib = find(d.name)
+                    if l.git == "" is nb_diag::die("deps::unknown", "nie ma biblioteki " + d.name + " w indeksie", "bytes search " + d.name) end
+                    url = l.git
+                end
+                let prev: [string] = string_split(locked(p, d.name), " ")
+                if rev == "" && array_len(prev) == 3 && prev[1] == url is rev = prev[2] end
+                dir = fetch(d.name, url, rev)
+                lock = lock + d.name + " " + url + " " + head_commit(dir) + "\n"
+            end
+            link(p, d.name, dir)
+            if fs::is_file(dir + "/Bytes.hk") || fs::is_file(dir + "/Bit.hk") is
+                let sub: nb_manifest::Project = nb_manifest::load(dir)
+                if d.version != "" && !nb_semver::satisfies(sub.version, d.version) is
+                    nb_diag::die("deps::version", d.name + " ma wersje " + sub.version + ", wymagana " + d.version, "zmien wymaganie lub rev")
+                end
+                for t in nb_manifest::deps(sub) is
+                    queue = array_push(queue, t)
+                    bases = array_push(bases, dir)
+                end
+            end
+        end
+    end
+    let _ = fs::write(p.root + "/Bytes.lock", lock)
+    return done
+end
+
+pub fn add(p: nb_manifest::Project, name: string, spec: string) is
+    for d in nb_manifest::deps(p) is
+        if d.name == name is nb_diag::die("deps::exists", name + " juz jest w zaleznosciach", "bytes remove " + name) end
+    end
+    if string_contains(spec, "\n") || string_contains(name, "\n") || string_contains(name, " ") is
+        nb_diag::die("deps::name", "niepoprawna nazwa lub specyfikacja", "")
+    end
+    let mut value: string = spec
+    if value == "" is value = "newest" end
+    let line: string = "-> " + name + " => " + value
+    let src: string = fs::read(p.file)
+    let mut text: string = src
+    if string_contains(src, "[dependencies]") is
+        text = string_replace(src, "[dependencies]", "[dependencies]\n" + line)
+    else
+        text = src + "\n[dependencies]\n" + line + "\n"
+    end
+    let _ = fs::write(p.file, text)
+    nb_ui::ok("dodano " + name + " = " + value)
+end
+
+pub fn remove(p: nb_manifest::Project, name: string) is
+    let mut out: [string] = []
+    let mut inside: bool = false
+    let mut skipping: bool = false
+    let mut found: bool = false
+    for line in string_split(fs::read(p.file), "\n") is
+        let t: string = string_trim(line)
+        if string_starts_with(t, "[") is
+            inside = t == "[dependencies]"
+            skipping = false
+        end
+        if skipping && string_starts_with(t, "-->") is
+            ;; podwpis usuwanej zaleznosci
+        elsif inside && (t == "-> " + name || string_starts_with(t, "-> " + name + " ")) is
+            skipping = true
+            found = true
+        else
+            skipping = false
+            out = array_push(out, line)
+        end
+    end
+    if !found is nb_diag::die("deps::missing", name + " nie jest zaleznoscia", "bytes list") end
+    let _ = fs::write(p.file, nb_util::glue(out, "\n"))
+    let _ = nb_util::exec("rm -rf " + nb_util::q(p.root + "/cache/libs/" + name))
+    nb_ui::ok("usunieto " + name)
+end
