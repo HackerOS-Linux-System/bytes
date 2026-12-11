@@ -1,0 +1,21 @@
+extern static [c] is
+    fn system(command: string) -> int
+    fn exit(code: int)
+end
+
+fn step(name: string, cmd: string) is
+    if system(cmd) != 0 is
+        write("FAIL " + name)
+        exit(1)
+    end
+    write("ok   " + name)
+end
+
+fn main() is
+    let dir: string = "/tmp/bytes-smoke"
+    let _ = system("rm -rf " + dir + " && mkdir -p " + dir)
+    step("new", "cd " + dir + " && bytes new demo")
+    step("detect", "cd " + dir + "/demo && bytes detect")
+    step("run", "cd " + dir + "/demo && bytes run")
+    step("cross", "cd " + dir + "/demo && bytes build --target aarch64-linux")
+end
