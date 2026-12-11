@@ -1,0 +1,52 @@
+mod nb_util
+
+fn num(parts: [string], i: int) -> int is
+    if i >= array_len(parts) is return 0 end
+    let p: string = parts[i]
+    if !nb_util::is_int(p) is return 0 end
+    return str_to_int(p)
+end
+
+pub fn clean(v: string) -> string is
+    let mut s: string = string_trim(v)
+    if string_starts_with(s, "v") is s = s[1..string_len(s)] end
+    return s
+end
+
+pub fn compare(a: string, b: string) -> int is
+    let x: [string] = string_split(clean(a), ".")
+    let y: [string] = string_split(clean(b), ".")
+    let mut i: int = 0
+    while i < 3 is
+        let m: int = num(x, i)
+        let n: int = num(y, i)
+        if m > n is return 1 end
+        if m < n is return 0 - 1 end
+        i = i + 1
+    end
+    return 0
+end
+
+fn after(s: string, n: int) -> string is
+    return clean(s[n..string_len(s)])
+end
+
+pub fn satisfies(version: string, req: string) -> bool is
+    let r: string = string_trim(req)
+    if r == "" || r == "*" || r == "newest" || r == "latest" is return true end
+    if string_starts_with(r, ">=") is return compare(version, after(r, 2)) >= 0 end
+    if string_starts_with(r, "=") is return compare(version, after(r, 1)) == 0 end
+    let mut base: string = r
+    let mut kind: string = ""
+    if string_starts_with(r, "^") || string_starts_with(r, "~") is
+        kind = r[0..1]
+        base = after(r, 1)
+    end
+    if compare(version, base) < 0 is return false end
+    if kind == "" is return true end
+    let v: [string] = string_split(clean(version), ".")
+    let b: [string] = string_split(clean(base), ".")
+    if num(v, 0) != num(b, 0) is return false end
+    if kind == "~" || num(b, 0) == 0 is return num(v, 1) == num(b, 1) end
+    return true
+end
