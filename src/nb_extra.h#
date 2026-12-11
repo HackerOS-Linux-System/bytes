@@ -1,0 +1,75 @@
+use "std -> fs" from "fs"
+use "bit -> git" from "hgit"
+use "bit -> container"
+mod nb_util
+mod nb_ui
+mod nb_diag
+mod nb_detect
+
+fn put(path: string, text: string) is
+    if !fs::exists(path) is
+        let _ = fs::write(path, text)
+    end
+end
+
+pub fn scaffold(dir: string, name: string, lang: string, lib: bool) is
+    if name == "" || string_contains(name, "/") || string_contains(name, " ") || string_starts_with(name, "-") || string_starts_with(name, ".") is
+        nb_diag::die("new::name", "niepoprawna nazwa projektu: " + name, "uzyj liter, cyfr, - i _")
+    end
+    nb_util::mkdirs(dir + "/tests")
+    let mut tag: string = "h#"
+    if lang == "hackerscript" is tag = "hs" end
+    let mut tool: string = "-> h# => 1.0"
+    if lang == "hackerscript" is tool = "-> hs => 0.6" end
+    put(dir + "/Bytes.hk", "! Manifest bytes\n[package]\n-> name => " + name + "\n-> version => 0.1.0\n-> lang => " + tag + "\n\n[toolchain]\n" + tool + "\n\n[cross]\n-> targets => [x86_64-linux-musl, aarch64-linux-musl]\n\n[dependencies]\n\n[commands]\n-> hello => echo hello\n")
+    if lang == "hsharp" is
+        nb_util::mkdirs(dir + "/src")
+        if lib is
+            put(dir + "/src/lib.h#", "pub fn greet() -> string is\n    return \"hello\"\nend\n")
+        else
+            put(dir + "/src/main.h#", "fn main() is\n    write(\"Hello from " + name + "\")\nend\n")
+        end
+    else
+        if lib is
+            nb_util::mkdirs(dir + "/lib")
+            put(dir + "/lib/mod.hcs", "pub fun greet() -> string [\n    return \"hello\"\n    end\n]\n")
+        else
+            nb_util::mkdirs(dir + "/cmd")
+            put(dir + "/cmd/main.hcs", "fun main() [\n    log(\"Hello from " + name + "\")\n    end\n]\n")
+        end
+    end
+    put(dir + "/.gitignore", "build/\ncache/\n")
+    if !fs::is_dir(dir + "/.git") is
+        match hgit::repository::init(dir, false) is
+            hgit::error::GitResult::Ok(_)  => nb_ui::info("zainicjowano repozytorium git")
+            hgit::error::GitResult::Err(_) => nb_ui::warn("nie udalo sie zainicjowac git")
+        end
+    end
+    nb_ui::ok("projekt " + name + " (" + nb_detect::pretty(lang) + ") w " + dir)
+end
+
+;; Ponawia `bytes build ...` w kontenerze. Tylko Linux i root.
+pub fn isolated(root: string, image: string, self_path: string, args: [string]) -> int is
+    if nb_util::host_os() != "linux" || nb_util::capture("id -u") != "0" is
+        nb_diag::die("isolate::root", "--isolated wymaga Linuxa i uprawnien roota", "sudo bytes build --isolated")
+    end
+    let store = container::open_default_store()
+    nb_ui::info("obraz " + image)
+    if container::image_pull(store, image) == "" is
+        nb_diag::die("isolate::pull", "nie moge pobrac obrazu " + image, "sprawdz siec lub podaj --image")
+    end
+    let mut o = container::container_options(image)
+    o = container::add_option(o, "volume", root + ":/work")
+    o = container::add_option(o, "volume", nb_util::home() + ":/bytes")
+    o = container::add_option(o, "volume", self_path + ":/usr/local/bin/bytes:ro")
+    o = container::set_option(o, "workdir", "/work")
+    o = container::add_option(o, "env", "BYTES_HOME=/bytes")
+    o = container::set_option(o, "network", "host")
+    o = container::set_option(o, "rm", "true")
+    let mut argv: [string] = ["/usr/local/bin/bytes"]
+    for a in args is
+        argv = array_push(argv, a)
+    end
+    o = container::set_command(o, argv)
+    return container::container_run(store, o)
+end
