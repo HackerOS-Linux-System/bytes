@@ -1,0 +1,140 @@
+use "std -> fs" from "fs"
+mod nb_hk
+mod nb_diag
+mod nb_util
+
+pub struct Dep is
+    pub name:    string
+    pub version: string
+    pub path:    string
+    pub git:     string
+    pub rev:     string
+end
+
+pub struct Project is
+    pub root:    string
+    pub file:    string
+    pub name:    string
+    pub version: string
+    pub lang:    string
+    pub entry:   string
+    pub edition: string
+    pub doc:     nb_hk::Doc
+end
+
+;; Szuka manifestu w biezacym katalogu i wyzej.
+pub fn find_root(start: string) -> string is
+    let mut dir: string = start
+    while dir != "" is
+        if fs::is_file(dir + "/Bytes.hk") || fs::is_file(dir + "/Bit.hk") is return dir end
+        let parts: [string] = string_split(dir, "/")
+        let n: int = array_len(parts)
+        if n <= 2 is return "" end
+        let mut up: [string] = []
+        let mut i: int = 0
+        while i < n - 1 is
+            up = array_push(up, parts[i])
+            i = i + 1
+        end
+        dir = nb_util::glue(up, "/")
+    end
+    return ""
+end
+
+pub fn manifest_path(root: string) -> string is
+    if fs::is_file(root + "/Bytes.hk") is return root + "/Bytes.hk" end
+    return root + "/Bit.hk"
+end
+
+fn pick(d: nb_hk::Doc, keys: [string]) -> string is
+    for k in keys is
+        let v: string = nb_hk::get(d, k)
+        if v != "" is return v end
+    end
+    return ""
+end
+
+fn check_sections(d: nb_hk::Doc) is
+    let known: [string] = ["package", "metadata", "toolchain", "layout", "build", "cross", "dependencies", "system-dependencies", "commands", "hooks", "features", "workspace", "test", "install"]
+    let mut seen: [string] = []
+    for e in d.entries is
+        let s: string = string_split(e.path, "/")[0]
+        if !nb_util::contains(known, s) && !nb_util::contains(seen, s) is
+            seen = array_push(seen, s)
+            nb_diag::warn_at("nieznana sekcja [" + s + "] (ignorowana)", d.file, d.src, e.offset, e.len)
+        end
+    end
+end
+
+pub fn load(root: string) -> Project is
+    let file: string = manifest_path(root)
+    let d: nb_hk::Doc = nb_hk::load(file)
+    check_sections(d)
+    let mut name: string = pick(d, ["package/name", "metadata/name"])
+    if name == "" is
+        let parts: [string] = string_split(root, "/")
+        name = parts[array_len(parts) - 1]
+    end
+    ;; nazwa trafia do sciezek i polecen powloki
+    if string_contains(name, "/") || string_contains(name, " ") || string_contains(name, "..") is
+        nb_diag::die("manifest::name", "niedozwolona nazwa pakietu: " + name, "uzyj liter, cyfr, - i _")
+    end
+    let mut ver: string = pick(d, ["package/version", "metadata/version"])
+    if ver == "" is ver = "0.1.0" end
+    return Project {
+        root: root, file: file, name: name, version: ver,
+        lang: pick(d, ["package/lang", "metadata/lang"]),
+        entry: pick(d, ["layout/entry", "build/entry", "package/entry"]),
+        edition: pick(d, ["package/edition", "metadata/edition"]),
+        doc: d
+    }
+end
+
+;; Pusty projekt dla katalogu bez manifestu (np. `bytes build` na golym kodzie).
+pub fn bare(root: string) -> Project is
+    let parts: [string] = string_split(root, "/")
+    let d: nb_hk::Doc = nb_hk::parse_text("Bytes.hk", "")
+    return Project {
+        root: root, file: "", name: parts[array_len(parts) - 1], version: "0.1.0",
+        lang: "", entry: "", edition: "", doc: d
+    }
+end
+
+fn looks_like_version(v: string) -> bool is
+    if v == "newest" || v == "*" || v == "latest" is return true end
+    for p in ["^", "~", "=", ">"] is
+        if string_starts_with(v, p) is return true end
+    end
+    if v == "" is return false end
+    return nb_util::is_int(string_split(v, ".")[0])
+end
+
+pub fn deps(p: Project) -> [Dep] is
+    let mut out: [Dep] = []
+    for name in nb_hk::children(p.doc, "dependencies") is
+        if string_contains(name, "/") || string_contains(name, "..") || string_contains(name, " ") || string_starts_with(name, "-") is
+            nb_diag::die("deps::name", "niedozwolona nazwa zaleznosci: " + name, "")
+        end
+        let base: string = "dependencies/" + name
+        let inline: string = nb_hk::get(p.doc, base)
+        let mut version: string = nb_hk::get(p.doc, base + "/version")
+        let path: string = nb_hk::get(p.doc, base + "/path")
+        let mut git: string = nb_hk::get(p.doc, base + "/git")
+        let mut rev: string = nb_hk::get(p.doc, base + "/rev")
+        if inline != "" is
+            let w: [string] = string_split(inline, " ")
+            if array_len(w) >= 2 && w[0] == "rev" is
+                rev = w[1]
+            elsif array_len(w) >= 2 && w[0] == "git" is
+                git = w[1]
+                if array_len(w) >= 3 is rev = w[array_len(w) - 1] end
+            elsif looks_like_version(inline) is
+                version = inline
+            else
+                git = inline
+            end
+        end
+        out = array_push(out, Dep { name: name, version: version, path: path, git: git, rev: rev })
+    end
+    return out
+end
